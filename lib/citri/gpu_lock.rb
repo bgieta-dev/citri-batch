@@ -50,6 +50,18 @@ module Citri
       end
     end
 
+    # Gives the GPU up for good, while the block of synchronize goes on.
+    def release
+      @lock.synchronize do
+        @entries.delete(@holder)
+        @holder = nil
+        @changed.broadcast
+      end
+    end
+
+    # Whether the holder came with this request.
+    def holds?(request) = @lock.synchronize { !@holder.nil? && @holder.request.equal?(request) }
+
     private
 
     def take(entry)

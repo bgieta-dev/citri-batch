@@ -379,7 +379,7 @@ module Citri
       raise
     rescue StandardError
       # A failed dispatch may already have changed part of the device state.
-      release_graph
+      release_graph if @gpu.holds?(turn)
       raise
     end
 
@@ -398,6 +398,34 @@ module Citri
         @timings ? @timings.excluded { switch_generation } : switch_generation
       end
       @slot
+    end
+
+    # Gives the GPU away while the conversation keeps its slot, and runs the
+    # block without it. The request must not touch the device again.
+    def lend_generation
+      join_pending_snapshot
+      turn = @request
+      @turn, turn.slot, turn.waiting = turn, @slot, true
+      @gpu.release
+      begin
+        yield
+      ensure
+        turn.waiting = false
+        turn.slot = nil
+      end
+    end
+
+    # Holds the GPU for lent conversations. Yields a callable that lets
+    # another request use it if one is due; its argument runs just before.
+    def drive_generation
+      turn = Turn.new(true, :driver)
+      @gpu.synchronize(turn) do
+        yield(lambda do |&before|
+          next unless @gpu.due?
+          before&.call
+          @gpu.hand_over
+        end)
+      end
     end
 
     def switch_generation

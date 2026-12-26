@@ -44,6 +44,25 @@ class LocksTest < Minitest::Test
     assert_equal %i[b c first b c b c], log
   end
 
+  def test_one_that_releases_does_not_wait_and_does_not_hold
+    gpu, log, gate = Citri::GPULock.new, [], Queue.new
+    first = waiting do
+      gpu.synchronize(:a) do
+        assert gpu.holds?(:a)
+        gpu.release
+        refute gpu.holds?(:a)
+        log << :released
+        gate.pop
+      end
+      log << :left
+    end
+    second = Thread.new { gpu.synchronize(:b) { log << :second } }
+    finish(second)
+    gate << true
+    finish(first)
+    assert_equal %i[released second left], log
+  end
+
   def test_one_alone_is_never_due
     gpu = ManualLock.new
     gpu.synchronize do

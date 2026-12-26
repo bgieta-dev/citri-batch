@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'timeout'
 require_relative '../lib/citri/prompt_cache'
 require_relative '../lib/citri/open_ai'
 
@@ -347,6 +348,43 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  # Lends its slot to a driver thread, which prefills its tokens under
+  # drive_generation; the request thread only yields what the driver made.
+  class LendCache < SlotCache
+    class << self
+      attr_accessor :entered, :release, :fail_next
+    end
+
+    private
+
+    def decode(ids, _boundary, limit, sampling, *, slot:)
+      lend_generation do
+        if self.class.entered
+          self.class.entered << :lent
+          self.class.release.pop
+        end
+        if self.class.fail_next
+          self.class.fail_next = false
+          raise 'lent failed'
+        end
+        driver = Thread.new do
+          drive_generation do |hand_over|
+            token = ids.last
+            Array.new(limit) do
+              raise 'bound to another request' unless @settings[slot] == sampling
+              @target.prefill([token], slot: slot) {}
+              rows = @target.all[slot].instance_variable_get(:@rows).first(@target.position(slot: slot))
+              token = (rows.sum*31 + rows.last*7 + rows.size) % 1009
+              hand_over.call
+              token
+            end
+          end
+        end
+        driver.value.each { |token| yield token }
+      end
+    end
+  end
+
   def ask(c, ids, limit = 30, sampling: nil, system_end: nil) = [].tap { |out| c.generate(ids, limit, sampling: sampling, seed: 1, reuse: true, system_end: system_end) { |t| out << t } }
   def alone(ids, limit = 30) = ask(TurnCache.new(Target.new, storage: :ram, ram_mib: 0), ids, limit)
 
@@ -424,6 +462,46 @@ class PromptCacheTest < Minitest::Test
       c.close
       assert_equal 0, c.instance_variable_get(:@blocks).bytes
     end
+  end
+
+  def test_lent_requests_reply_as_alone
+    c = LendCache.new(4, storage: :ram)
+    prompts = Array.new(4) { |i| Array.new(2000, i+1) }
+    assert_equal prompts.map { |ids| alone(ids, 40) }, together(c, 4) { |i| ask(c, prompts[i], 40, sampling: i) }
+    verify(c)
+  ensure
+    c&.close
+  end
+
+  def test_a_lent_slot_is_not_taken
+    c = LendCache.new(2, storage: :ram)
+    ids = Array.new(1000, 7)
+    LendCache.entered, LendCache.release = Queue.new, Queue.new
+    lent = Thread.new { ask(c, ids, 20, sampling: 0) }
+    Timeout.timeout(5) { LendCache.entered.pop } # lent, inside lend_generation
+    LendCache.entered = nil # the others must not wait on the gate
+    lent_slot = c.slots.all.index { |t| t.tokens.first(10) == [7]*10 }
+    before = c.slots.all[lent_slot].tokens.dup
+    ask(c, Array.new(1000, 8), 5, sampling: 1)
+    ask(c, Array.new(1000, 9), 5, sampling: 2)
+    assert_equal before, c.slots.all[lent_slot].tokens
+    LendCache.release << true
+    assert_equal alone(ids, 20), lent.value
+  ensure
+    LendCache.entered = LendCache.release = nil
+    c&.close
+  end
+
+  def test_an_error_after_lending_keeps_the_device
+    c = LendCache.new(2, storage: :ram)
+    LendCache.fail_next = true
+    assert_raises(RuntimeError) { ask(c, Array.new(1000, 5), 10) }
+    target = c.instance_variable_get(:@target)
+    assert_equal alone(Array.new(1000, 6), 10), ask(c, Array.new(1000, 6), 10)
+    assert_same target, c.instance_variable_get(:@target)
+  ensure
+    LendCache.fail_next = false
+    c&.close
   end
 
   def test_requests_in_slots_that_end_early
